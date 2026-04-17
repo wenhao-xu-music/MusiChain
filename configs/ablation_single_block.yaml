@@ -1,0 +1,10 @@
+# Ablation: MusiChain with single memory block (no chained memory)
+# Expected accuracy drop: -5.9 points (Table 3)
+
+_base_: default.yaml
+
+model:
+  n_blocks: 1
+
+logging:
+  experiment_name: ablation_single_block

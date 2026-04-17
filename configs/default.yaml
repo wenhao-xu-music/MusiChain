@@ -1,0 +1,53 @@
+# MusiChain — Default Configuration
+# Matches the experimental setup in Section 4.1 of the paper.
+
+# --- Model ---
+model:
+  num_classes: 10
+  d_model: 256
+  num_freq_bins: 128
+  segment_length: 64        # L_s: time frames per segment
+  n_blocks: 8               # Number of chained memory blocks
+  tokens_per_block: 32      # m: tokens per memory block
+  num_summary_tokens: 32    # r: summary tokens for read/write
+  encoder_layers: 4         # L: MAE Transformer layers
+  encoder_heads: 8          # h: attention heads
+  encoder_ffn_dim: 768      # FFN hidden dimension (3 × d)
+  dropout: 0.1
+
+# --- Audio Preprocessing ---
+audio:
+  sample_rate: 22050
+  n_mels: 128
+  n_fft: 2048
+  hop_length: 512
+  segment_length: 64
+  normalize: true
+
+# --- Training ---
+train:
+  epochs: 200
+  batch_size: 32
+  lr: 0.0005               # 5e-4
+  weight_decay: 0.0001
+  optimizer: adam
+  scheduler: cosine         # Cosine annealing
+  warmup_epochs: 5
+  num_workers: 4
+  seed: 3407
+  val_interval: 1           # Validate every N epochs
+  save_top_k: 3             # Keep top-k checkpoints by val accuracy
+  gradient_clip: 1.0
+
+# --- Dataset ---
+data:
+  dataset: gtzan
+  root: ./data/gtzan        # Path to GTZAN dataset
+  n_folds: 10               # 10-fold cross-validation
+  fold: 0                   # Current fold (0-9)
+
+# --- Logging ---
+logging:
+  log_dir: ./logs
+  checkpoint_dir: ./checkpoints
+  experiment_name: musichain_gtzan

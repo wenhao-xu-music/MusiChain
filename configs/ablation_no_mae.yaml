@@ -1,0 +1,10 @@
+# Ablation: MusiChain without Music-Aware Encoder (standard Transformer)
+# Expected accuracy drop: -10.9 points (Table 3)
+
+_base_: default.yaml
+
+model:
+  disable_freq_bias: true
+
+logging:
+  experiment_name: ablation_no_mae
