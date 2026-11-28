@@ -1,5 +1,4 @@
 # Ablation: MusiChain without adaptive token summarization (avg pooling)
-# Expected accuracy drop: -8.8 points (Table 3)
 
 _base_: default.yaml
 

@@ -1,135 +1,76 @@
-"""
-MusiChain evaluation script.
-
-Evaluates a trained checkpoint on GTZAN, reporting overall accuracy and
-per-genre precision/recall/F1 (Table 1 and Table 2 in the paper).
-
-Usage:
-    python evaluate.py --config configs/default.yaml --checkpoint checkpoints/best.pth
-    python evaluate.py --config configs/default.yaml --checkpoint checkpoints/best.pth --fold 0
-"""
-
-from __future__ import annotations
+"""Export one verified checkpoint's clip-level GTZAN predictions."""
 
 import argparse
+import csv
+import hashlib
+import json
+from pathlib import Path
 
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader
 
+from datasets.gtzan_dataset import GTZANDataset, GTZAN_GENRES, inventory, load_manifest
 from musichain import MusiChain
 from musichain.audio_preprocessing import AudioConfig
-from datasets import GTZANDataset
-from datasets.gtzan_dataset import GTZAN_GENRES
-from utils import load_config, setup_logger, compute_accuracy, compute_per_class_metrics, set_seed
 from train import collate_fn
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate MusiChain")
-    parser.add_argument("--config", type=str, default="configs/default.yaml")
-    parser.add_argument("--checkpoint", type=str, required=True,
-                        help="Path to model checkpoint (.pth)")
-    parser.add_argument("--fold", type=int, default=None)
-    parser.add_argument("--device", type=str, default="auto")
-    return parser.parse_args()
-
-
-@torch.no_grad()
-def evaluate(
-    model: nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-):
-    """Run evaluation and return predictions and targets."""
-    model.eval()
-    all_preds, all_targets = [], []
-
-    for mel, labels in loader:
-        mel = mel.to(device, dtype=torch.float32)
-        labels = labels.to(device)
-
-        logits = model(mel)
-        preds = logits.argmax(dim=1)
-        all_preds.append(preds)
-        all_targets.append(labels)
-
-    return torch.cat(all_preds), torch.cat(all_targets)
+from utils import set_seed
 
 
 def main():
-    args = parse_args()
-    cfg = load_config(args.config)
-
-    if args.fold is not None:
-        cfg["data"]["fold"] = args.fold
-    fold = cfg["data"]["fold"]
-
-    if args.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        device = torch.device(args.device)
-
-    set_seed(cfg["train"].get("seed", 3407))
-    logger = setup_logger("evaluate")
-
-    # Audio config
-    audio_cfg = AudioConfig(
-        sample_rate=cfg["audio"]["sample_rate"],
-        n_mels=cfg["audio"]["n_mels"],
-        n_fft=cfg["audio"]["n_fft"],
-        hop_length=cfg["audio"]["hop_length"],
-        segment_length=cfg["audio"]["segment_length"],
-        normalize=cfg["audio"]["normalize"],
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--split", choices=["val", "test"], default="val")
+    parser.add_argument("--root", help="Override the checkpoint's data location")
+    parser.add_argument("--manifest", help="Path to the original manifest, with identical bytes")
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--device", default="auto")
+    args = parser.parse_args()
+    device = torch.device(
+        ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
     )
-
-    # Dataset
-    val_ds = GTZANDataset(
-        root=cfg["data"]["root"], split="val", fold=fold,
-        n_folds=cfg["data"]["n_folds"], audio_config=audio_cfg,
+    path = Path(args.checkpoint)
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    cfg = checkpoint["config"]
+    data = cfg["data"]
+    files = inventory(args.root or data["root"])
+    manifest, manifest_hash = load_manifest(args.manifest or data["manifest"], files)
+    if checkpoint.get("manifest_sha256") != manifest_hash:
+        raise ValueError("Checkpoint has no matching manifest provenance. Use verified checkpoints.")
+    cv_seed, fold = data["cv_seed"], data["fold"]
+    audio = AudioConfig(**cfg["audio"])
+    dataset = GTZANDataset(files, manifest, args.split, cv_seed, fold, audio)
+    set_seed(cfg["train"]["seed"])
+    loader = DataLoader(
+        dataset, batch_size=cfg["train"]["batch_size"], shuffle=False,
+        num_workers=cfg["train"]["num_workers"], collate_fn=collate_fn,
     )
-    val_loader = DataLoader(
-        val_ds, batch_size=cfg["train"]["batch_size"], shuffle=False,
-        num_workers=cfg["train"].get("num_workers", 4), collate_fn=collate_fn,
-    )
-
-    logger.info(f"Evaluating fold {fold} | {len(val_ds)} clips | Device: {device}")
-
-    # Model
-    model_cfg = cfg["model"]
-    model = MusiChain(
-        num_classes=model_cfg["num_classes"],
-        d_model=model_cfg["d_model"],
-        num_freq_bins=model_cfg["num_freq_bins"],
-        segment_length=model_cfg["segment_length"],
-        n_blocks=model_cfg["n_blocks"],
-        tokens_per_block=model_cfg["tokens_per_block"],
-        num_summary_tokens=model_cfg["num_summary_tokens"],
-        encoder_layers=model_cfg["encoder_layers"],
-        encoder_heads=model_cfg["encoder_heads"],
-        encoder_ffn_dim=model_cfg["encoder_ffn_dim"],
-        dropout=model_cfg["dropout"],
-    ).to(device)
-
-    # Load checkpoint
-    ckpt = torch.load(args.checkpoint, map_location=device)
-    model.load_state_dict(ckpt["model_state_dict"])
-    logger.info(f"Loaded checkpoint: {args.checkpoint}")
-    if "val_acc" in ckpt:
-        logger.info(f"  Checkpoint val_acc: {ckpt['val_acc']*100:.1f}%")
-
-    # Evaluate
-    preds, targets = evaluate(model, val_loader, device)
-    acc = compute_accuracy(preds, targets)
-    logger.info(f"Overall Accuracy: {acc*100:.1f}%")
-
-    # Per-class metrics
-    per_class = compute_per_class_metrics(preds, targets, GTZAN_GENRES)
-    logger.info("Per-genre results:")
-    logger.info(f"  {'Genre':<12} {'Prec':>6} {'Rec':>6} {'F1':>6}")
-    logger.info(f"  {'-'*32}")
-    for genre, m in per_class.items():
-        logger.info(f"  {genre:<12} {m['precision']:>5.1f}% {m['recall']:>5.1f}% {m['f1']:>5.1f}%")
+    model = MusiChain(**cfg["model"]).to(device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.eval()
+    with torch.inference_mode():
+        predictions = [
+            (int(target), int(prediction))
+            for features, targets in loader
+            for target, prediction in zip(targets, model(features.to(device)).argmax(1).cpu())
+        ]
+    signature = hashlib.sha256(json.dumps(
+        {"model": cfg["model"], "audio": cfg["audio"]}, sort_keys=True
+    ).encode()).hexdigest()
+    checkpoint_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["split", "run_id", "cv_seed", "training_seed", "fold", "epoch", "clip_id",
+                         "true_genre", "predicted_genre", "manifest_sha256", "configuration_sha256",
+                         "checkpoint_sha256"])
+        writer.writerows(
+            [args.split, checkpoint["run_id"], cv_seed, cfg["train"]["seed"], fold, checkpoint["epoch"],
+             clip, GTZAN_GENRES[y], GTZAN_GENRES[pred], manifest_hash, signature, checkpoint_hash]
+            for clip, (y, pred) in zip(dataset.clip_ids, predictions)
+        )
+    accuracy = sum(y == pred for y, pred in predictions) / len(predictions)
+    print(f"{args.split} accuracy: {accuracy:.2%} over {len(predictions)} clips. Exported {output}.")
 
 
 if __name__ == "__main__":

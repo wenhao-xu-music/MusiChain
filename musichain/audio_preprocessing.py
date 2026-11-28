@@ -14,7 +14,7 @@ Default parameters match the paper:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
@@ -39,12 +39,13 @@ class AudioConfig:
     hop_length: int = 512
     segment_length: int = 64
     normalize: bool = True
+    backend: str = "torchaudio"
 
 
 class AudioPreprocessor:
     """Load audio, compute mel-spectrogram, normalize, and segment.
 
-    This class uses *torchaudio* when available, falling back to *librosa*.
+    Select torchaudio or librosa explicitly for each experiment.
     All heavy computation is NumPy/Torch-based and device-agnostic.
 
     Args:
@@ -65,29 +66,15 @@ class AudioPreprocessor:
         self.cfg = config or AudioConfig()
         self._backend: Optional[str] = None
         self._mel_transform = None
-        self._init_backend()
+        from importlib import import_module
+
+        if self.cfg.backend not in {"torchaudio", "librosa"}:
+            raise ValueError(f"Unsupported audio backend: {self.cfg.backend}")
+        import_module(self.cfg.backend)
+        self._backend = self.cfg.backend
 
     # ------------------------------------------------------------------
     # Backend initialization
-    # ------------------------------------------------------------------
-
-    def _init_backend(self) -> None:
-        """Detect available audio backend (torchaudio preferred)."""
-        try:
-            import torchaudio  # noqa: F401
-            self._backend = "torchaudio"
-        except ImportError:
-            try:
-                import librosa  # noqa: F401
-                self._backend = "librosa"
-            except ImportError:
-                raise ImportError(
-                    "Either torchaudio or librosa is required. "
-                    "Install via: pip install torchaudio  OR  pip install librosa"
-                )
-
-    # ------------------------------------------------------------------
-    # Loading
     # ------------------------------------------------------------------
 
     def load_audio(self, path: str) -> Tuple[torch.Tensor, int]:
@@ -102,7 +89,7 @@ class AudioPreprocessor:
         if self._backend == "torchaudio":
             import torchaudio
 
-            waveform, sr = torchaudio.load(path)
+            waveform, sr = torchaudio.load(path, backend="soundfile")
             # Mix to mono
             if waveform.size(0) > 1:
                 waveform = waveform.mean(dim=0, keepdim=True)
@@ -140,6 +127,13 @@ class AudioPreprocessor:
                     n_fft=self.cfg.n_fft,
                     hop_length=self.cfg.hop_length,
                     n_mels=self.cfg.n_mels,
+                    win_length=self.cfg.n_fft,
+                    window_fn=torch.hann_window,
+                    center=True,
+                    pad_mode="reflect",
+                    power=2.0,
+                    norm=None,
+                    mel_scale="htk",
                 )
             mel = self._mel_transform(waveform)       # (1, F, T)
             mel = torch.log1p(mel)                     # log(1 + mel)
@@ -192,6 +186,8 @@ class AudioPreprocessor:
         """
         L_s = self.cfg.segment_length
         N = mel.size(0) // L_s
+        if N == 0 or not torch.isfinite(mel).all():
+            raise ValueError("Audio must yield at least one segment with finite features.")
         mel = mel[: N * L_s, :]
         return mel.reshape(N, L_s, -1)
 

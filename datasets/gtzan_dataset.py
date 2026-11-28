@@ -1,141 +1,133 @@
-"""
-GTZAN dataset loader for MusiChain.
-
-Supports the standard 10-fold cross-validation protocol described in Section 4.1.
-GTZAN contains 1,000 clips of 30 seconds each across 10 genres:
-    Blues, Classical, Country, Disco, Hip-hop, Jazz, Metal, Pop, Reggae, Rock.
-
-Usage:
-    dataset = GTZANDataset(root="./data/gtzan", split="train", fold=0)
-    mel, label = dataset[0]  # mel: (T, 128), label: int
-"""
+"""GTZAN inventory, deterministic partition manifests, and audio loading."""
 
 from __future__ import annotations
 
-import os
-import glob
-from typing import List, Tuple, Optional, Callable
+import hashlib
+import json
+import random
+from pathlib import Path
 
-import torch
 from torch.utils.data import Dataset
 
-from musichain.audio_preprocessing import AudioPreprocessor, AudioConfig
-
+from musichain.audio_preprocessing import AudioConfig, AudioPreprocessor
 
 GTZAN_GENRES = [
     "blues", "classical", "country", "disco", "hiphop",
     "jazz", "metal", "pop", "reggae", "rock",
 ]
+N_FOLDS = 10
+TEST_PER_GENRE = 20
 
 
-def get_gtzan_fold_splits(
-    root: str,
-    n_folds: int = 10,
-    fold: int = 0,
-    seed: int = 3407,
-) -> Tuple[List[str], List[int], List[str], List[int]]:
-    """Generate train/val file lists for a given fold.
+def inventory(root):
+    root = Path(root)
+    for name in ("genres_original", "genres"):
+        if (root / name).is_dir():
+            root = root / name
+            break
+    files = {}
+    for genre in GTZAN_GENRES:
+        for path in sorted((root / genre).iterdir()):
+            if path.is_file() and path.suffix.lower() in {".wav", ".au"}:
+                clip_id = path.stem
+                if not clip_id.startswith(f"{genre}.") or clip_id in files:
+                    raise ValueError(f"Unexpected or duplicate GTZAN clip ID: {path}")
+                files[clip_id] = path
+    return files
 
-    Each genre has 100 clips. We split each genre into n_folds equal parts
-    and hold out one part as validation.
 
-    Returns:
-        (train_files, train_labels, val_files, val_labels)
-    """
-    import random
-    rng = random.Random(seed)
+def make_manifest(files, test_seed, cv_seeds, excluded):
+    if len(set(cv_seeds)) != 3 or len(cv_seeds) != 3:
+        raise ValueError("Supply three distinct CV split seeds.")
+    if set(excluded) - set(files):
+        raise ValueError("An excluded clip was not found in the audio inventory.")
+    test, development = [], {}
+    for genre_index, genre in enumerate(GTZAN_GENRES):
+        ids = sorted(key for key in files if key.split(".")[0] == genre)
+        if len(ids) != 100:
+            raise ValueError(f"Expected the 100 original {genre} IDs, found {len(ids)}.")
+        ids = [key for key in ids if key not in excluded]
+        if len(ids) < TEST_PER_GENRE + N_FOLDS:
+            raise ValueError(f"Too few usable clips for {genre}.")
+        random.Random(test_seed + genre_index).shuffle(ids)
+        test.extend(ids[:TEST_PER_GENRE])
+        development[genre] = sorted(ids[TEST_PER_GENRE:])
+    folds = {}
+    for seed in cv_seeds:
+        parts = [[] for _ in range(N_FOLDS)]
+        for genre_index, ids in enumerate(development.values()):
+            order = ids.copy()
+            random.Random(seed + genre_index).shuffle(order)
+            for index, clip_id in enumerate(order):
+                parts[(index + genre_index) % N_FOLDS].append(clip_id)
+        folds[str(seed)] = [sorted(part) for part in parts]
+    return {
+        "schema": 1, "test_seed": test_seed, "fixed_test": sorted(test),
+        "cv_validation": folds, "excluded": dict(sorted(excluded.items())),
+    }
 
-    all_files, all_labels = [], []
-    for genre_idx, genre in enumerate(GTZAN_GENRES):
-        genre_dir = os.path.join(root, "genres_original", genre)
-        if not os.path.isdir(genre_dir):
-            genre_dir = os.path.join(root, genre)
-        files = sorted(glob.glob(os.path.join(genre_dir, "*.wav")))
-        if not files:
-            files = sorted(glob.glob(os.path.join(genre_dir, "*.au")))
-        rng_copy = random.Random(seed + genre_idx)
-        rng_copy.shuffle(files)
-        all_files.extend(files)
-        all_labels.extend([genre_idx] * len(files))
 
-    # Stratified split per genre
-    train_files, train_labels = [], []
-    val_files, val_labels = [], []
-
-    for genre_idx in range(len(GTZAN_GENRES)):
-        indices = [i for i, l in enumerate(all_labels) if l == genre_idx]
-        fold_size = len(indices) // n_folds
-        val_start = fold * fold_size
-        val_end = val_start + fold_size
-
-        for j, idx in enumerate(indices):
-            if val_start <= j < val_end:
-                val_files.append(all_files[idx])
-                val_labels.append(all_labels[idx])
-            else:
-                train_files.append(all_files[idx])
-                train_labels.append(all_labels[idx])
-
-    return train_files, train_labels, val_files, val_labels
+def load_manifest(path, files=None):
+    raw = Path(path).read_bytes()
+    manifest = json.loads(raw)
+    test = manifest["fixed_test"]
+    cv = manifest["cv_validation"]
+    if (manifest.get("schema") != 1 or len(cv) != 3 or
+            len({int(seed) for seed in cv}) != 3 or
+            any(seed != str(int(seed)) for seed in cv)):
+        raise ValueError("Expected schema 1 and three integer CV split seeds.")
+    if len(test) != 200 or len(set(test)) != 200 or any(
+        sum(key.split(".")[0] == genre for key in test) != TEST_PER_GENRE
+        for genre in GTZAN_GENRES
+    ):
+        raise ValueError("Fixed test must contain 20 unique clips per genre.")
+    excluded = manifest["excluded"]
+    if not isinstance(excluded, dict) or any(not str(reason).strip() for reason in excluded.values()):
+        raise ValueError("Exclusions must map clip IDs to reasons.")
+    development = None
+    for parts in cv.values():
+        flat = [key for part in parts for key in part]
+        if (len(parts) != N_FOLDS or any(not part for part in parts) or
+                len(set(flat)) != len(flat) or set(flat).intersection(test) or
+                set(flat + test).intersection(excluded)):
+            raise ValueError("CV folds must cover development once and exclude all test and excluded IDs.")
+        if development is None:
+            development = set(flat)
+        elif development != set(flat):
+            raise ValueError("Every CV run must cover the same development partition.")
+    expected = development | set(test) | set(excluded)
+    if len(expected) != 1000 or any(
+        sum(key.split(".")[0] == genre for key in expected) != 100 for genre in GTZAN_GENRES
+    ):
+        raise ValueError("Manifest must account for all 100 original IDs per genre.")
+    if files is not None and expected != set(files):
+        raise ValueError("The audio inventory does not match the manifest.")
+    return manifest, hashlib.sha256(raw).hexdigest()
 
 
 class GTZANDataset(Dataset):
-    """PyTorch Dataset for GTZAN with on-the-fly mel-spectrogram extraction.
+    """Load only the clips assigned to the requested partition."""
 
-    Args:
-        root: Path to GTZAN dataset root.
-        split: "train" or "val".
-        fold: Cross-validation fold index (0-9).
-        n_folds: Total number of folds.
-        audio_config: AudioConfig for preprocessing.
-        transform: Optional transform applied to the mel-spectrogram tensor.
-        seed: Random seed for fold splitting.
-    """
-
-    def __init__(
-        self,
-        root: str,
-        split: str = "train",
-        fold: int = 0,
-        n_folds: int = 10,
-        audio_config: Optional[AudioConfig] = None,
-        transform: Optional[Callable] = None,
-        seed: int = 3407,
-    ):
-        super().__init__()
-        assert split in ("train", "val"), f"split must be 'train' or 'val', got {split}"
-
-        train_f, train_l, val_f, val_l = get_gtzan_fold_splits(
-            root, n_folds, fold, seed
-        )
-        if split == "train":
-            self.files, self.labels = train_f, train_l
+    def __init__(self, files, manifest, split, cv_seed, fold, audio_config=None):
+        if split not in {"train", "val", "test"} or not 0 <= fold < N_FOLDS:
+            raise ValueError("Invalid partition or fold.")
+        if split == "test":
+            self.clip_ids = manifest["fixed_test"]
         else:
-            self.files, self.labels = val_f, val_l
-
+            parts = manifest["cv_validation"][str(cv_seed)]
+            self.clip_ids = parts[fold] if split == "val" else sorted(
+                clip for index, part in enumerate(parts) if index != fold for clip in part
+            )
+        self.files = files
         self.preprocessor = AudioPreprocessor(audio_config)
-        self.transform = transform
 
-    def __len__(self) -> int:
-        return len(self.files)
+    def __len__(self):
+        return len(self.clip_ids)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
-        path = self.files[idx]
-        label = self.labels[idx]
-
+    def __getitem__(self, idx):
+        clip_id = self.clip_ids[idx]
         try:
-            mel = self.preprocessor.from_file(path)  # (N, L_s, F)
-        except Exception:
-            # Return zeros on load failure (rare corrupt files in GTZAN)
-            mel = torch.zeros(1, self.preprocessor.cfg.segment_length,
-                              self.preprocessor.cfg.n_mels)
-            label = 0
-
-        # Flatten segments back to (T', F) for model input
-        N, L_s, F = mel.shape
-        mel = mel.reshape(N * L_s, F)  # (T', F)
-
-        if self.transform is not None:
-            mel = self.transform(mel)
-
-        return mel, label
+            mel = self.preprocessor.from_file(str(self.files[clip_id]))
+        except Exception as exc:
+            raise RuntimeError(f"Audio preprocessing failed for {clip_id}: {self.files[clip_id]}") from exc
+        return mel.flatten(0, 1), GTZAN_GENRES.index(clip_id.split(".")[0])

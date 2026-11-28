@@ -60,6 +60,9 @@ class MusiChain(nn.Module):
         encoder_heads: int = 8,
         encoder_ffn_dim: int = 768,
         dropout: float = 0.1,
+        disable_tmf: bool = False,
+        replace_mae: bool = False,
+        disable_token_summarization: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -81,17 +84,17 @@ class MusiChain(nn.Module):
         )
 
         # --- TMF ---
-        self.tmf = TemporalMemoryFusion(d_model, encoder_heads, dropout)
+        self.tmf = None if disable_tmf else TemporalMemoryFusion(d_model, encoder_heads, dropout)
 
         # --- Read / Write token summarizers ---
         # Read: summarize [F^t ‖ I^t] (tokens_per_block + 1 input tokens)
-        self.read_summarizer = AdaptiveTokenSummarizer(
+        self.read_summarizer = None if disable_token_summarization else AdaptiveTokenSummarizer(
             in_channels=d_model,
             num_summary_tokens=num_summary_tokens,
             dropout_rate=dropout,
         )
         # Write: summarize [F^t ‖ I^t ‖ O^t]
-        self.write_summarizer = AdaptiveTokenSummarizer(
+        self.write_summarizer = None if disable_token_summarization else AdaptiveTokenSummarizer(
             in_channels=d_model,
             num_summary_tokens=tokens_per_block,
             dropout_rate=dropout,
@@ -101,14 +104,21 @@ class MusiChain(nn.Module):
         self.write_gate_logit = nn.Parameter(torch.tensor(0.0))
 
         # --- Music-Aware Encoder ---
-        self.encoder = MusicAwareEncoder(
-            d_model=d_model,
-            num_heads=encoder_heads,
-            num_layers=encoder_layers,
-            dim_feedforward=encoder_ffn_dim,
-            dropout=dropout,
-            num_freq_bins=num_summary_tokens,
-        )
+        if replace_mae:
+            layer = nn.TransformerEncoderLayer(
+                d_model, encoder_heads, encoder_ffn_dim, dropout,
+                activation="gelu", batch_first=True,
+            )
+            self.encoder = nn.TransformerEncoder(layer, encoder_layers, norm=nn.LayerNorm(d_model))
+        else:
+            self.encoder = MusicAwareEncoder(
+                d_model=d_model,
+                num_heads=encoder_heads,
+                num_layers=encoder_layers,
+                dim_feedforward=encoder_ffn_dim,
+                dropout=dropout,
+                num_freq_bins=num_summary_tokens,
+            )
 
         # --- Classification head ---
         self.pool = nn.AdaptiveAvgPool1d(1)
@@ -181,18 +191,20 @@ class MusiChain(nn.Module):
 
             # (a) TMF: fuse adjacent memory blocks
             current, prev, nxt = self.memory.read()
-            F_t = self.tmf(current, prev, nxt)    # (B, m, d)
+            F_t = current if self.tmf is None else self.tmf(current, prev, nxt)    # (B, m, d)
 
             # (b) Read: TokenSummarize([F^t ‖ I^t])
             read_input = torch.cat([F_t, I_t], dim=1)       # (B, m+1, d)
-            R_t = self.read_summarizer(read_input)           # (B, r, d)
+            R_t = (read_input.mean(dim=1, keepdim=True).expand(-1, self.num_summary_tokens, -1)
+                   if self.read_summarizer is None else self.read_summarizer(read_input))           # (B, r, d)
 
             # (c) MAE: encode
             O_t = self.encoder(R_t)                          # (B, r, d)
 
             # (d) Write: gated token summarization
             write_input = torch.cat([F_t, I_t, O_t], dim=1) # (B, m+1+r, d)
-            new_block = self.write_summarizer(write_input)   # (B, m, d)
+            new_block = (write_input.mean(dim=1, keepdim=True).expand(-1, self.tokens_per_block, -1)
+                         if self.write_summarizer is None else self.write_summarizer(write_input))   # (B, m, d)
             # Blend with current memory via learnable gate α
             updated_block = write_gate * new_block + (1 - write_gate) * current
             self.memory.write(updated_block)

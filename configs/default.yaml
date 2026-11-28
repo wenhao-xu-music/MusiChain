@@ -1,5 +1,5 @@
 # MusiChain — Default Configuration
-# Matches the experimental setup in Section 4.1 of the paper.
+# Public reference implementation. See README for provenance.
 
 # --- Model ---
 model:
@@ -23,6 +23,7 @@ audio:
   hop_length: 512
   segment_length: 64
   normalize: true
+  backend: torchaudio
 
 # --- Training ---
 train:
@@ -32,18 +33,17 @@ train:
   weight_decay: 0.0001
   optimizer: adam
   scheduler: cosine         # Cosine annealing
-  warmup_epochs: 5
   num_workers: 4
   seed: 3407
   val_interval: 1           # Validate every N epochs
-  save_top_k: 3             # Keep top-k checkpoints by val accuracy
   gradient_clip: 1.0
 
 # --- Dataset ---
 data:
   dataset: gtzan
   root: ./data/gtzan        # Path to GTZAN dataset
-  n_folds: 10               # 10-fold cross-validation
+  manifest: ./data/gtzan_split.json
+  cv_seed: 3407              # Selects a development split in the manifest
   fold: 0                   # Current fold (0-9)
 
 # --- Logging ---

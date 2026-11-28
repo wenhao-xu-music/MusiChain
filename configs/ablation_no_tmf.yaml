@@ -1,5 +1,4 @@
 # Ablation: MusiChain without Temporal Memory Fusion (TMF)
-# Expected accuracy drop: -12.2 points (Table 3)
 
 _base_: default.yaml
 

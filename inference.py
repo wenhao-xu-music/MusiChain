@@ -54,6 +54,9 @@ def main():
         encoder_heads=model_cfg.get("encoder_heads", 8),
         encoder_ffn_dim=model_cfg.get("encoder_ffn_dim", 768),
         dropout=0.0,  # No dropout at inference
+        disable_tmf=model_cfg.get("disable_tmf", False),
+        replace_mae=model_cfg.get("replace_mae", False),
+        disable_token_summarization=model_cfg.get("disable_token_summarization", False),
     ).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
@@ -67,6 +70,7 @@ def main():
         hop_length=audio_cfg_dict.get("hop_length", 512),
         segment_length=audio_cfg_dict.get("segment_length", 64),
         normalize=audio_cfg_dict.get("normalize", True),
+        backend=audio_cfg_dict.get("backend", "torchaudio"),
     )
     preprocessor = AudioPreprocessor(audio_cfg)
     segments = preprocessor.from_file(args.audio)  # (N, L_s, F)

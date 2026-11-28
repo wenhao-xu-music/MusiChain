@@ -1,12 +1,7 @@
-# MusiChain — Python dependencies
-# Tested with Python 3.9+
-
-torch>=2.0.0
-torchaudio>=2.0.0
-numpy>=1.24.0
-pyyaml>=6.0
-tqdm>=4.65.0
-librosa>=0.10.0       # Fallback audio backend (optional if torchaudio is installed)
-soundfile>=0.12.0     # Audio I/O backend for librosa
-scikit-learn>=1.3.0   # Optional: for additional metrics
-tensorboard>=2.14.0   # Optional: training visualization
+# Reference environment: Python 3.10. Install matching PyTorch builds for your device.
+torch==2.6.0
+torchaudio==2.6.0
+numpy==1.26.4
+PyYAML==6.0.2
+librosa==0.10.2.post1
+soundfile==0.13.1

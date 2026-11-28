@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import os
 import time
+import platform
+from importlib.metadata import version
 
 import torch
 import torch.nn as nn
@@ -22,7 +24,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from musichain import MusiChain
 from musichain.audio_preprocessing import AudioConfig
-from datasets import GTZANDataset
+from datasets.gtzan_dataset import GTZANDataset, inventory, load_manifest
 from utils import load_config, setup_logger, compute_accuracy, set_seed
 
 
@@ -32,6 +34,8 @@ def parse_args() -> argparse.Namespace:
                         help="Path to YAML config file")
     parser.add_argument("--fold", type=int, default=None,
                         help="Override fold index (0-9)")
+    parser.add_argument("--cv-seed", type=int, help="Development partition seed")
+    parser.add_argument("--seed", type=int, help="Training RNG seed")
     parser.add_argument("--device", type=str, default="auto",
                         help="Device: 'cuda', 'cpu', or 'auto'")
     return parser.parse_args()
@@ -114,9 +118,17 @@ def main():
     if args.fold is not None:
         cfg["data"]["fold"] = args.fold
 
+    if args.cv_seed is not None:
+        cfg["data"]["cv_seed"] = args.cv_seed
+    if args.seed is not None:
+        cfg["train"]["seed"] = args.seed
     fold = cfg["data"]["fold"]
+    cv_seed = cfg["data"]["cv_seed"]
+    run_seed = cfg["train"]["seed"]
     train_cfg = cfg["train"]
     model_cfg = cfg["model"]
+    if not 1 <= train_cfg["val_interval"] <= train_cfg["epochs"]:
+        raise ValueError("Validation interval must be within the total training epochs.")
 
     # Device
     if args.device == "auto":
@@ -125,38 +137,39 @@ def main():
         device = torch.device(args.device)
 
     # Seed
-    set_seed(train_cfg.get("seed", 3407))
+    set_seed(run_seed)
 
     # Logger
     exp_name = cfg["logging"]["experiment_name"]
-    log_dir = os.path.join(cfg["logging"]["log_dir"], f"{exp_name}_fold{fold}")
+    run_id = f"{exp_name}_cv{cv_seed}_seed{run_seed}_fold{fold}"
+    log_dir = os.path.join(cfg["logging"]["log_dir"], run_id)
     logger = setup_logger(f"train_fold{fold}", log_dir)
     logger.info(f"Config: {args.config} | Fold: {fold} | Device: {device}")
 
-    # Audio config
-    audio_cfg = AudioConfig(
-        sample_rate=cfg["audio"]["sample_rate"],
-        n_mels=cfg["audio"]["n_mels"],
-        n_fft=cfg["audio"]["n_fft"],
-        hop_length=cfg["audio"]["hop_length"],
-        segment_length=cfg["audio"]["segment_length"],
-        normalize=cfg["audio"]["normalize"],
-    )
+    audio_cfg = AudioConfig(**cfg["audio"])
+    if (audio_cfg.segment_length != model_cfg["segment_length"] or
+            audio_cfg.n_mels != model_cfg["num_freq_bins"]):
+        raise ValueError("Audio feature dimensions must match the model configuration.")
 
     # Datasets
-    train_ds = GTZANDataset(
-        root=cfg["data"]["root"], split="train", fold=fold,
-        n_folds=cfg["data"]["n_folds"], audio_config=audio_cfg,
-    )
-    val_ds = GTZANDataset(
-        root=cfg["data"]["root"], split="val", fold=fold,
-        n_folds=cfg["data"]["n_folds"], audio_config=audio_cfg,
-    )
+    files = inventory(cfg["data"]["root"])
+    manifest, manifest_hash = load_manifest(cfg["data"]["manifest"], files)
+    train_ds = GTZANDataset(files, manifest, "train", cv_seed, fold, audio_cfg)
+    val_ds = GTZANDataset(files, manifest, "val", cv_seed, fold, audio_cfg)
+    environment = {
+        "python": platform.python_version(), "platform": platform.platform(),
+        "numpy": version("numpy"), "torch": str(torch.__version__),
+        "audio_backend": audio_cfg.backend, "audio_version": version(audio_cfg.backend),
+        "cuda": torch.version.cuda, "cudnn": torch.backends.cudnn.version(),
+        "device": torch.cuda.get_device_name(device) if device.type == "cuda" else str(device),
+    }
+    logger.info(f"Manifest SHA-256: {manifest_hash} | CV seed: {cv_seed} | Training seed: {run_seed}")
+    logger.info(f"Environment: {environment}")
 
     train_loader = DataLoader(
         train_ds, batch_size=train_cfg["batch_size"], shuffle=True,
         num_workers=train_cfg.get("num_workers", 4), drop_last=True,
-        collate_fn=collate_fn,
+        collate_fn=collate_fn, generator=torch.Generator().manual_seed(run_seed),
     )
     val_loader = DataLoader(
         val_ds, batch_size=train_cfg["batch_size"], shuffle=False,
@@ -167,19 +180,7 @@ def main():
     logger.info(f"Train: {len(train_ds)} clips | Val: {len(val_ds)} clips")
 
     # Model
-    model = MusiChain(
-        num_classes=model_cfg["num_classes"],
-        d_model=model_cfg["d_model"],
-        num_freq_bins=model_cfg["num_freq_bins"],
-        segment_length=model_cfg["segment_length"],
-        n_blocks=model_cfg["n_blocks"],
-        tokens_per_block=model_cfg["tokens_per_block"],
-        num_summary_tokens=model_cfg["num_summary_tokens"],
-        encoder_layers=model_cfg["encoder_layers"],
-        encoder_heads=model_cfg["encoder_heads"],
-        encoder_ffn_dim=model_cfg["encoder_ffn_dim"],
-        dropout=model_cfg["dropout"],
-    ).to(device)
+    model = MusiChain(**model_cfg).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info(f"Model parameters: {num_params / 1e6:.2f}M")
@@ -194,11 +195,11 @@ def main():
     criterion = nn.CrossEntropyLoss()
 
     # Checkpoint directory
-    ckpt_dir = os.path.join(cfg["logging"]["checkpoint_dir"], f"{exp_name}_fold{fold}")
-    os.makedirs(ckpt_dir, exist_ok=True)
+    ckpt_dir = os.path.join(cfg["logging"]["checkpoint_dir"], run_id)
+    os.makedirs(ckpt_dir, exist_ok=False)
 
     # Training loop
-    best_acc = 0.0
+    best_acc = -1.0
     for epoch in range(1, train_cfg["epochs"] + 1):
         t0 = time.time()
         train_loss = train_one_epoch(
@@ -220,7 +221,7 @@ def main():
         )
 
         # Save checkpoint
-        if val_acc > best_acc:
+        if epoch % train_cfg.get("val_interval", 1) == 0 and val_acc > best_acc:
             best_acc = val_acc
             torch.save({
                 "epoch": epoch,
@@ -228,7 +229,11 @@ def main():
                 "optimizer_state_dict": optimizer.state_dict(),
                 "val_acc": val_acc,
                 "config": cfg,
-            }, os.path.join(ckpt_dir, "best.pth"))
+                "manifest_sha256": manifest_hash,
+                "environment": environment,
+                "run_id": run_id,
+            }, os.path.join(ckpt_dir, "best.tmp"))
+            os.replace(os.path.join(ckpt_dir, "best.tmp"), os.path.join(ckpt_dir, "best.pth"))
             logger.info(f"  → New best: {best_acc*100:.1f}%")
 
     logger.info(f"Training complete. Best val accuracy: {best_acc*100:.1f}%")
